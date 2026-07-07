@@ -1,0 +1,30 @@
+self.curator
+Copyright (C) 2026 selfdothost / the self.ai contributors
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License version 3, as published by the Free
+Software Foundation. The full text is in LICENSE.
+
+--------------------------------------------------------------------------------
+Provenance & retained upstream notice
+--------------------------------------------------------------------------------
+
+self.curator is a fully vendored, renamed fork of NVIDIA NeMo Curator
+(https://github.com/NVIDIA-NeMo/Curator), originally licensed Apache-2.0. The
+Python package was renamed nemo_curator -> curator.
+
+Why fully vendored: self.ai licenses the combined work under GPLv3. Apache-2.0
+is one-way compatible with GPLv3, so the upstream code is included here under
+GPLv3 while its original Apache-2.0 license text is retained in
+LICENSE.nvidia-apache-2.0. The upstream copyright (Copyright (c) NVIDIA
+CORPORATION) remains in the per-file Apache-2.0 headers throughout the source. A
+GPLv3 combined work cannot be contributed back to an Apache-2.0 upstream, so
+self.curator is a hard vendor: we do not track or push to the original project.
+self.curator is not affiliated with, endorsed by, or connected to NVIDIA.
+
+self.curator is the dataset / corpus curation component of the self.ai stack: it
+feeds fine-tuning data for self.llamolotl and eval task data for
+self.language-eval / self.code-eval.
+
+The original Apache-2.0 license text is preserved verbatim in
+LICENSE.nvidia-apache-2.0.

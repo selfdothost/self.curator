@@ -1,0 +1,58 @@
+# self.curator CI — yard-native build of the NeMo Curator + FastAPI worker image.
+#
+# kaniko on `bigbuild` -> container.home (same convention as self.ai / self.chat /
+# self.llamolotl). Heavy: CUDA cudnn-devel base + `uv sync` of NeMo Curator
+# (text_cpu + deduplication_cuda12) + supervisord/FastAPI on :8094. GPU-less at
+# build time. Dockerfile.selfai pins CUDA 12.8.1 / ubuntu24.04 via ARG defaults,
+# so no --build-arg needed. curator is vendored in-repo (no submodules).
+#
+# Image lands at $CI_REGISTRY_IMAGE:<short-sha> + :latest, on the yard's
+# private registry. self.ai's curator connection defaults to
+# http://self-curator:8094.
+
+stages: [build, publish]
+
+include:
+  - project: 'selfshipyard/selfai/self.ai'
+    ref: main
+    file: '.gitlab/ci-templates/sync-public-alpha.yml'
+
+# --- publish: mirror main -> public-alpha (GitLab + GitHub), scheduled only -
+sync:public-alpha:
+  extends: .sync-public-alpha
+  variables:
+    MIRROR_EXCLUDE_PATHS: ""
+
+default:
+  tags: [bigbuild]
+
+variables:
+  GIT_SUBMODULE_STRATEGY: none
+  # Skip LFS smudge — the only LFS file is tests/data/audio/.../dev.tar.gz (an
+  # audio test fixture, not a build input), and its object is missing on the LFS
+  # server. Fetching it would fail the clone; the image build doesn't need it.
+  GIT_LFS_SKIP_SMUDGE: "1"
+  IMAGE: $CI_REGISTRY_IMAGE
+
+build:curator:
+  stage: build
+  image:
+    name: gcr.io/kaniko-project/executor:debug
+    entrypoint: [""]
+  timeout: 4h
+  before_script:
+    - mkdir -p /kaniko/.docker
+    - echo "{\"auths\":{\"$CI_REGISTRY\":{\"auth\":\"$(printf '%s:%s' "$CI_REGISTRY_USER" "$CI_JOB_TOKEN" | base64 | tr -d '\n')\"}}}" > /kaniko/.docker/config.json
+  script:
+    - >
+      /kaniko/executor
+      --context "$CI_PROJECT_DIR"
+      --dockerfile Dockerfile.selfai
+      --cache=true --cache-repo "$IMAGE/cache"
+      --compressed-caching=false
+      --snapshot-mode=redo
+      --destination "$IMAGE:$CI_COMMIT_SHORT_SHA"
+      --destination "$IMAGE:latest"
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH == "main"'
