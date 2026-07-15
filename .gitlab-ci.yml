@@ -10,7 +10,7 @@
 # private registry. self.ai's curator connection defaults to
 # http://self-curator:8094.
 
-stages: [build, publish]
+stages: [test, build, publish]
 
 include:
   - project: 'selfshipyard/selfai/self.ai'
@@ -33,6 +33,55 @@ variables:
   # server. Fetching it would fail the clone; the image build doesn't need it.
   GIT_LFS_SKIP_SMUDGE: "1"
   IMAGE: $CI_REGISTRY_IMAGE
+
+# --- test: pytest against the self.ai wrapper layer, not upstream NeMo Curator -
+# Plain pip install (not the kaniko/Dockerfile.selfai path) of curator[text_cpu]
+# + the same FastAPI/pytest extras Dockerfile.selfai installs into the runtime
+# image. curator's base deps (torch, transformers, ray[default,data],
+# cosmos-xenna) are NOT torch-free like self.ai/api's — there's no light
+# dependency set here, so this job is heavier than a typical "test" stage;
+# stays on `bigbuild` (the default tag) rather than a lighter runner.
+#
+# Scope matches tests/run_tests.sh exactly: tests/api, tests/nodes,
+# tests/pipeline, tests/test_selfai_fixtures.py — the self.ai-added wrapper
+# tests, not NeMo Curator's own upstream test tree. `-m "not gpu and not
+# integration"` excludes the marks that need real GPU hardware or an
+# already-running Ray cluster.
+#
+# tests/test_selfai_fixtures.py hardcodes /app/... paths matching
+# Dockerfile.selfai's COPY layout (api/, tests/ -> /app/), and
+# tests/run_tests.sh's own docstring documents running it inside that
+# container (`docker compose exec self-curator /app/tests/run_tests.sh`).
+# The `ln -sfn "$CI_PROJECT_DIR" /app` below mirrors that layout so those
+# path-hardcoded tests resolve without a real container build.
+#
+# allow_failure: true — this was wired up without a confirmed clean local
+# pass: tests/conftest.py (vendored upstream, not ours to edit) has an
+# autouse session fixture that starts a real Ray cluster bound to the host's
+# network interface for every test, which the review sandbox that added this
+# stage couldn't exercise. Flip to blocking once a real pipeline run is
+# green. Tracked in self.curator#2.
+test:curator:
+  stage: test
+  image: python:3.11-slim-bookworm
+  timeout: 1h
+  before_script:
+    - apt-get update && apt-get install -y --no-install-recommends build-essential gcc g++ python3-dev git && rm -rf /var/lib/apt/lists/*
+    - ln -sfn "$CI_PROJECT_DIR" /app
+    - cd /app && pip install --no-cache-dir -e ".[text_cpu]"
+    - pip install --no-cache-dir fastapi "uvicorn[standard]" python-multipart aiofiles pyyaml pytest pytest-asyncio pytest-cov pytest-httpserver pytest-loguru
+  script:
+    - cd /app && python -m pytest tests/api tests/nodes tests/pipeline tests/test_selfai_fixtures.py -m "not gpu and not integration" -q --junitxml=tests/results/junit.xml
+  artifacts:
+    when: always
+    reports:
+      junit: tests/results/junit.xml
+  allow_failure: true
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes: [api/**/*, tests/**/*, curator/**/*, pyproject.toml, uv.lock]
+    - if: '$CI_COMMIT_BRANCH == "main"'
+      changes: [api/**/*, tests/**/*, curator/**/*, pyproject.toml, uv.lock]
 
 build:curator:
   stage: build

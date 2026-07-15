@@ -113,8 +113,10 @@ ENV HF_HOME="/workspace/curator/cache/hf-hub"
 # Install FastAPI, test dependencies into the existing venv
 # python-multipart is required by FastAPI to parse Form/UploadFile — the
 # /api/data/upload endpoint that receives curation input over HTTP.
+# lakefs is the self.corpus write path (api/corpus.py) — soft-disabled at
+# runtime until SELF_CORPUS_LAKEFS_* credentials are configured.
 RUN uv pip install --no-cache-dir \
-    fastapi "uvicorn[standard]" python-multipart aiofiles pyyaml pytest pytest-asyncio
+    fastapi "uvicorn[standard]" python-multipart aiofiles pyyaml pytest pytest-asyncio lakefs
 
 # Create workspace directories
 RUN mkdir -p /workspace/curator/data \

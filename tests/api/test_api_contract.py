@@ -21,6 +21,8 @@ pytestmark = pytest.mark.fast
 
 import uuid as _uuid_mod
 
+import main as main_module
+
 
 def _stage_code(class_name=None):
     """Generate valid stage source with a unique class name.
@@ -55,10 +57,14 @@ def _create_input_file(workspace, name="input.jsonl", records=3):
 
 
 def _job_create_body(input_path, **overrides):
+    # output_path must resolve inside DATA_DIR (main.py's _validate_data_path,
+    # self.ai#14) -- read main_module.DATA_DIR at call time so this picks up
+    # the temp_workspace fixture's monkeypatched value, not whatever it was
+    # when this module was first imported.
     body = {
         "name": "test-job",
         "input_path": input_path,
-        "output_path": "/tmp/output",
+        "output_path": str(main_module.DATA_DIR / "output"),
         "text_field": "text",
         "stages": [{"type": "WordCountFilter", "params": {}}],
     }

@@ -17,7 +17,7 @@ from typing import Any, Dict, List, Optional
 import aiofiles
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 # ─── Constants ──────────────────────────────────────────────────────────
 
@@ -32,6 +32,27 @@ PYTHON = VENV_BIN / "python"
 RUN_PIPELINE_SCRIPT = Path("/app/api/run_pipeline.py")
 
 API_VERSION = "1.0.0"
+
+
+def _validate_data_path(path_str: str, field_name: str) -> Path:
+    """Resolve `path_str` and confirm it stays inside DATA_DIR.
+
+    /api/jobs takes input_path/output_path as raw strings with no other
+    authn/authz of its own (self.ai#14) -- without this, a caller can point
+    input_path at any file this container can read (info disclosure) or
+    output_path at any path it can write (arbitrary file write), since
+    run_pipeline.py creates/writes output_path unconditionally and just
+    reads whatever input_path resolves to.
+    """
+    resolved = Path(path_str).resolve()
+    try:
+        resolved.relative_to(DATA_DIR.resolve())
+    except ValueError:
+        raise HTTPException(
+            status_code=400,
+            detail=f"{field_name} must be inside {DATA_DIR} (got: {path_str})",
+        )
+    return resolved
 
 # ─── Enums and Models ───────────────────────────────────────────────────
 
@@ -51,7 +72,7 @@ class StageConfig(BaseModel):
 
 
 class CurationJobCreate(BaseModel):
-    name: str = "curation-job"
+    name: str = Field(default="curation-job", max_length=200)
     input_path: str
     output_path: str
     text_field: str = "text"
@@ -101,6 +122,7 @@ class CurationJob(BaseModel):
     config_file: str
     error_message: Optional[str] = None
     output_format: Optional[str] = None
+    lakefs_commit_id: Optional[str] = None
 
 
 class HealthResponse(BaseModel):
@@ -279,6 +301,12 @@ def _poll_jobs_once():
                     job.error_message = f"Process exited with code {rc}. Tail:\n{tail}"
                 except Exception:
                     job.error_message = f"Process exited with code {rc}"
+            else:
+                from corpus import commit_job_output
+
+                job.lakefs_commit_id = commit_job_output(
+                    job.job_id, job.name, job.output_path
+                )
             del _processes[job_id]
             _save_jobs()
 
@@ -435,8 +463,9 @@ def get_text_stage(category: str, stage_id: str):
 @app.post("/api/jobs", status_code=201)
 def create_job(req: CurationJobCreate) -> CurationJob:
     """Create and start a new curation pipeline job."""
-    # Validate input path exists
-    input_path = Path(req.input_path)
+    # Validate paths stay inside DATA_DIR, then that input actually exists
+    input_path = _validate_data_path(req.input_path, "input_path")
+    _validate_data_path(req.output_path, "output_path")
     if not input_path.exists():
         raise HTTPException(
             status_code=400,
