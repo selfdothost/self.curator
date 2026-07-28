@@ -7,10 +7,12 @@ Sub-package conftest.py files import fixtures from here directly.
 import os
 import subprocess
 import sys
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
+import jwt
 import pytest
 
 # Make api/ importable from the repo layout (not the Docker /app/api path)
@@ -26,6 +28,54 @@ from main import (  # noqa: E402
     app,
 )
 import main as main_module  # noqa: E402
+import auth as auth_module  # noqa: E402
+
+
+# ── Service-ticket auth (self.curator#5 / self.ai#25) ────────────
+#
+# Mirrors self.llamolotl's tests/conftest.py test-ticket helper exactly
+# (same shape, same "pytest-only secret, never used outside pytest"
+# posture) — see self.llamolotl's api/tests/conftest.py.
+
+TEST_SERVICE_AUTH_SECRET = "pytest-only-service-auth-secret"
+TEST_SERVICE_AUTH_AUDIENCE = "self.curator"
+
+# Every scope this API currently gates, so the default `client` fixture can
+# hit any endpoint without individual tests needing to know about scopes —
+# scope enforcement itself is covered separately in tests/api/test_auth.py.
+ALL_SCOPES = (
+    "jobs:read jobs:create jobs:write "
+    "data:read data:write "
+    "stages:read stages:write"
+)
+
+
+def mint_test_ticket(
+    scope=ALL_SCOPES,
+    audience=TEST_SERVICE_AUTH_AUDIENCE,
+    secret=TEST_SERVICE_AUTH_SECRET,
+    # Session-scoped `client` below mints one ticket for the whole test
+    # session, not one per request like production's mint-immediately-
+    # before-the-call pattern — a much longer TTL than self.ai's real
+    # DEFAULT_TICKET_TTL_SECONDS (120s) keeps it valid for the session's
+    # duration. auth.py's validation logic itself is unaware of and
+    # unaffected by this — `exp` is just whatever the minter puts in it.
+    ttl_seconds=3600,
+    **extra_claims,
+):
+    """Mint a service ticket signed with the pytest test secret. Mirrors
+    self.ai's minting side (api/selfai_ui/utils/service_auth.py) closely
+    enough to exercise the same validation path as production."""
+    now = int(time.time())
+    payload = {
+        "iss": "self.ai",
+        "aud": audience,
+        "scope": scope,
+        "iat": now,
+        "exp": now + ttl_seconds,
+    }
+    payload.update(extra_claims)
+    return jwt.encode(payload, secret, algorithm="HS256")
 
 
 # ── TestClient ───────────────────────────��──────────────────────
@@ -33,8 +83,25 @@ import main as main_module  # noqa: E402
 
 @pytest.fixture(scope="session")
 def client():
-    """Session-scoped FastAPI TestClient. No real server is started."""
-    return TestClient(app)
+    """Session-scoped FastAPI TestClient, with SERVICE_AUTH_SECRET configured
+    and a valid, all-scopes service ticket attached by default.
+
+    These tests exercise business logic, not the auth layer itself — scope/
+    expiry/audience enforcement is covered in tests/api/test_auth.py.
+    Patching auth_module.SERVICE_AUTH_SECRET here (rather than leaving it
+    unset) also means a missing-secret misconfiguration can't accidentally
+    make these tests pass by having every route 503 in a way that looks
+    like success.
+    """
+    original_secret = auth_module.SERVICE_AUTH_SECRET
+    auth_module.SERVICE_AUTH_SECRET = TEST_SERVICE_AUTH_SECRET
+
+    c = TestClient(app)
+    c.headers.update({auth_module.TICKET_HEADER: mint_test_ticket()})
+
+    yield c
+
+    auth_module.SERVICE_AUTH_SECRET = original_secret
 
 
 # ── Temporary workspace ──────���──────────────────────────────────

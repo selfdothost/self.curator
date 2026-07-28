@@ -115,8 +115,11 @@ ENV HF_HOME="/workspace/curator/cache/hf-hub"
 # /api/data/upload endpoint that receives curation input over HTTP.
 # lakefs is the self.corpus write path (api/corpus.py) — soft-disabled at
 # runtime until SELF_CORPUS_LAKEFS_* credentials are configured.
+# PyJWT is intentionally left unpinned here, matching self.llamolotl's own
+# Dockerfile comment for the same dependency — it's the service-ticket auth
+# module's (api/auth.py, self.curator#5 / self.ai#25) only new requirement.
 RUN uv pip install --no-cache-dir \
-    fastapi "uvicorn[standard]" python-multipart aiofiles pyyaml pytest pytest-asyncio lakefs
+    fastapi "uvicorn[standard]" python-multipart aiofiles pyyaml pytest pytest-asyncio lakefs PyJWT
 
 # Create workspace directories
 RUN mkdir -p /workspace/curator/data \

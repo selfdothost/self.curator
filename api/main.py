@@ -15,9 +15,11 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import aiofiles
-from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
+
+from auth import require_scope
 
 # ─── Constants ──────────────────────────────────────────────────────────
 
@@ -350,7 +352,7 @@ def health_check() -> HealthResponse:
 
 
 @app.get("/api/text")
-def list_text_categories():
+def list_text_categories(_auth=Depends(require_scope("stages:read"))):
     """List all text stage categories and their stages."""
     from stage_registry import get_text_stages_by_category
 
@@ -367,7 +369,7 @@ class CustomStageCreate(BaseModel):
 
 
 @app.post("/api/text/custom/stages", status_code=201)
-def create_custom_stage(req: CustomStageCreate):
+def create_custom_stage(req: CustomStageCreate, _auth=Depends(require_scope("stages:write"))):
     """Save a user-defined custom stage.
 
     The code must define exactly one concrete ProcessingStage subclass.
@@ -383,7 +385,7 @@ def create_custom_stage(req: CustomStageCreate):
 
 
 @app.get("/api/text/custom/stages")
-def list_custom_stages():
+def list_custom_stages(_auth=Depends(require_scope("stages:read"))):
     """List all user-defined custom stages."""
     from stage_registry import _load_custom_index
 
@@ -401,7 +403,7 @@ def list_custom_stages():
 
 
 @app.get("/api/text/custom/stages/{stage_uuid}")
-def get_custom_stage(stage_uuid: str):
+def get_custom_stage(stage_uuid: str, _auth=Depends(require_scope("stages:read"))):
     """Get full details for a custom stage, including source code."""
     from stage_registry import get_custom_stage_detail
 
@@ -412,7 +414,7 @@ def get_custom_stage(stage_uuid: str):
 
 
 @app.delete("/api/text/custom/stages/{stage_uuid}")
-def remove_custom_stage(stage_uuid: str):
+def remove_custom_stage(stage_uuid: str, _auth=Depends(require_scope("stages:write"))):
     """Delete a custom stage."""
     from stage_registry import delete_custom_stage
 
@@ -422,7 +424,7 @@ def remove_custom_stage(stage_uuid: str):
 
 
 @app.post("/api/text/custom/stages/validate-name")
-def validate_stage_name(name: str):
+def validate_stage_name(name: str, _auth=Depends(require_scope("stages:read"))):
     """Check if a stage name is available (no conflicts)."""
     from stage_registry import validate_custom_stage_name
 
@@ -436,7 +438,7 @@ def validate_stage_name(name: str):
 
 
 @app.get("/api/text/{category}/stages")
-def list_category_stages(category: str):
+def list_category_stages(category: str, _auth=Depends(require_scope("stages:read"))):
     """List stages in a specific text category."""
     from stage_registry import get_category_stages
 
@@ -447,7 +449,7 @@ def list_category_stages(category: str):
 
 
 @app.get("/api/text/{category}/stages/{stage_id}")
-def get_text_stage(category: str, stage_id: str):
+def get_text_stage(category: str, stage_id: str, _auth=Depends(require_scope("stages:read"))):
     """Get full details and parameters for a specific text stage."""
     from stage_registry import get_text_stage_detail
 
@@ -461,7 +463,7 @@ def get_text_stage(category: str, stage_id: str):
 
 
 @app.post("/api/jobs", status_code=201)
-def create_job(req: CurationJobCreate) -> CurationJob:
+def create_job(req: CurationJobCreate, _auth=Depends(require_scope("jobs:create"))) -> CurationJob:
     """Create and start a new curation pipeline job."""
     # Validate paths stay inside DATA_DIR, then that input actually exists
     input_path = _validate_data_path(req.input_path, "input_path")
@@ -526,13 +528,17 @@ def create_job(req: CurationJobCreate) -> CurationJob:
 
 
 @app.get("/api/jobs")
-def list_jobs() -> List[CurationJob]:
+def list_jobs(_auth=Depends(require_scope("jobs:read"))) -> List[CurationJob]:
     """List all curation jobs."""
     return sorted(_jobs.values(), key=lambda j: j.created_at, reverse=True)
 
 
 @app.post("/api/data/upload")
-async def upload_input(name: str = Form(...), file: UploadFile = File(...)) -> dict:
+async def upload_input(
+    name: str = Form(...),
+    file: UploadFile = File(...),
+    _auth=Depends(require_scope("data:write")),
+) -> dict:
     """Receive a curation input file over HTTP so the API and curator don't need a
     shared volume. The bytes are streamed into the curator's own data dir; the
     returned curator-local input/output paths are what the caller puts in the job
@@ -557,7 +563,7 @@ def _job_output_files(job: "CurationJob") -> tuple[Path, list[Path]]:
 
 
 @app.get("/api/jobs/{job_id}/output")
-def list_job_output(job_id: str) -> dict:
+def list_job_output(job_id: str, _auth=Depends(require_scope("jobs:read"))) -> dict:
     """List the output files a completed job produced, so the caller can pull them
     back over HTTP (the counterpart to /api/data/upload)."""
     job = _jobs.get(job_id)
@@ -571,7 +577,7 @@ def list_job_output(job_id: str) -> dict:
 
 
 @app.get("/api/jobs/{job_id}/output/{filename}")
-def download_job_output(job_id: str, filename: str):
+def download_job_output(job_id: str, filename: str, _auth=Depends(require_scope("jobs:read"))):
     """Stream one output file back to the caller."""
     if "/" in filename or ".." in filename:
         raise HTTPException(status_code=400, detail="Invalid filename")
@@ -586,7 +592,7 @@ def download_job_output(job_id: str, filename: str):
 
 
 @app.get("/api/jobs/{job_id}")
-def get_job(job_id: str) -> CurationJob:
+def get_job(job_id: str, _auth=Depends(require_scope("jobs:read"))) -> CurationJob:
     """Get curation job details."""
     job = _jobs.get(job_id)
     if not job:
@@ -596,7 +602,10 @@ def get_job(job_id: str) -> CurationJob:
 
 @app.get("/api/jobs/{job_id}/logs")
 async def get_job_logs(
-    job_id: str, tail: int = Query(100), stream: bool = Query(False)
+    job_id: str,
+    tail: int = Query(100),
+    stream: bool = Query(False),
+    _auth=Depends(require_scope("jobs:read")),
 ):
     """Get job logs. Use stream=true for live tailing."""
     job = _jobs.get(job_id)
@@ -651,19 +660,19 @@ def _do_cancel(job_id: str) -> dict:
 
 
 @app.delete("/api/jobs/{job_id}")
-def cancel_job(job_id: str):
+def cancel_job(job_id: str, _auth=Depends(require_scope("jobs:write"))):
     """Cancel a running, pending, or scheduled curation job."""
     return _do_cancel(job_id)
 
 
 @app.post("/api/jobs/{job_id}/cancel")
-def cancel_job_post(job_id: str):
+def cancel_job_post(job_id: str, _auth=Depends(require_scope("jobs:write"))):
     """Cancel a job (POST alias for schedule-page compatibility)."""
     return _do_cancel(job_id)
 
 
 @app.post("/api/jobs/{job_id}/schedule")
-def schedule_job(job_id: str, body: ScheduleJobRequest):
+def schedule_job(job_id: str, body: ScheduleJobRequest, _auth=Depends(require_scope("jobs:write"))):
     """Set a future run time for a pending job."""
     job = _jobs.get(job_id)
     if not job:
@@ -679,7 +688,7 @@ def schedule_job(job_id: str, body: ScheduleJobRequest):
 
 
 @app.post("/api/jobs/{job_id}/unschedule")
-def unschedule_job(job_id: str):
+def unschedule_job(job_id: str, _auth=Depends(require_scope("jobs:write"))):
     """Remove the scheduled time from a job (returns it to pending)."""
     job = _jobs.get(job_id)
     if not job:
@@ -694,7 +703,7 @@ def unschedule_job(job_id: str):
 
 
 @app.post("/api/jobs/{job_id}/approve")
-def approve_job(job_id: str):
+def approve_job(job_id: str, _auth=Depends(require_scope("jobs:write"))):
     """Start a pending or scheduled job immediately."""
     job = _jobs.get(job_id)
     if not job:
@@ -711,7 +720,7 @@ def approve_job(job_id: str):
 
 
 @app.get("/api/data")
-def list_data():
+def list_data(_auth=Depends(require_scope("data:read"))):
     """List files in the data volume."""
     files = []
     if DATA_DIR.exists():

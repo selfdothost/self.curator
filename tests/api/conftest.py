@@ -10,4 +10,13 @@ for p in (_API_DIR, _TESTS_DIR):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-from selfai_conftest import client, temp_workspace, job_factory, _vram_guard  # noqa: F401,E402
+from selfai_conftest import (  # noqa: F401,E402
+    ALL_SCOPES,
+    TEST_SERVICE_AUTH_AUDIENCE,
+    TEST_SERVICE_AUTH_SECRET,
+    client,
+    job_factory,
+    mint_test_ticket,
+    temp_workspace,
+    _vram_guard,
+)

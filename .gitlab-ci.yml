@@ -1,14 +1,21 @@
 # self.curator CI — yard-native build of the NeMo Curator + FastAPI worker image.
 #
-# kaniko on `bigbuild` -> container.home (same convention as self.ai / self.chat /
-# self.llamolotl). Heavy: CUDA cudnn-devel base + `uv sync` of NeMo Curator
-# (text_cpu + deduplication_cuda12) + supervisord/FastAPI on :8094. GPU-less at
-# build time. Dockerfile.selfai pins CUDA 12.8.1 / ubuntu24.04 via ARG defaults,
-# so no --build-arg needed. curator is vendored in-repo (no submodules).
+# buildkit-rootless on `bigbuild` -> container.home (gitlab-profile#60 /
+# self.infrastructure#143). NOT kaniko: kaniko's writable layer always lands on
+# the node's containerd root and can't be redirected (OOM-ing tight nodes);
+# buildkit's state is a flag (`--root`) pointed at the /builds mount, rootless.
+# Heavy: CUDA cudnn-devel base + `uv sync` of NeMo Curator (text_cpu +
+# deduplication_cuda12) + supervisord/FastAPI on :8094. GPU-less at build time.
+# Dockerfile.selfai pins CUDA 12.8.1 / ubuntu24.04 via ARG defaults, so no
+# --build-arg needed. curator is vendored in-repo (no submodules).
 #
-# Image lands at $CI_REGISTRY_IMAGE:<short-sha> + :latest, on the yard's
-# private registry. self.ai's curator connection defaults to
-# http://self-curator:8094.
+# NB: buildkit's --local dockerfile= is a DIRECTORY and defaults to a file named
+# `Dockerfile`, so the non-standard name is passed via `--opt filename=`.
+# The kaniko-only memory workarounds (--compressed-caching / --snapshot-mode)
+# are dropped — buildkit doesn't need them.
+#
+# Two-job split (selfinfra/zlib reference): build:curator is the MR gate (builds,
+# NO push); publish:curator builds + pushes :sha and :latest on main only.
 
 stages: [test, build, publish]
 
@@ -28,39 +35,35 @@ default:
 
 variables:
   GIT_SUBMODULE_STRATEGY: none
-  # Skip LFS smudge — the only LFS file is tests/data/audio/.../dev.tar.gz (an
-  # audio test fixture, not a build input), and its object is missing on the LFS
-  # server. Fetching it would fail the clone; the image build doesn't need it.
+  # Skip LFS smudge — the only LFS file is a missing audio test fixture, not a
+  # build input; fetching it would fail the clone.
   GIT_LFS_SKIP_SMUDGE: "1"
   IMAGE: $CI_REGISTRY_IMAGE
+  BUILDKIT_IMAGE: "moby/buildkit:v0.31.2-rootless"   # pinned, not master
+  # Bursty CI jobs: SMALL requests so a job schedules even on a busy node, HIGH
+  # limits so it can burst when it actually runs. These jobs sit idle until
+  # triggered, need real CPU/RAM only briefly, and don't all run at once — so
+  # right-sizing the request (not the limit) is what lets k8s bin-pack them.
+  # Requires the runner to permit resource overwrites (self.infrastructure#173).
+  KUBERNETES_CPU_REQUEST: "250m"
+  KUBERNETES_CPU_LIMIT: "8"
+  KUBERNETES_MEMORY_REQUEST: "1Gi"
+  KUBERNETES_MEMORY_LIMIT: "16Gi"
 
-# --- test: pytest against the self.ai wrapper layer, not upstream NeMo Curator -
-# Plain pip install (not the kaniko/Dockerfile.selfai path) of curator[text_cpu]
-# + the same FastAPI/pytest extras Dockerfile.selfai installs into the runtime
-# image. curator's base deps (torch, transformers, ray[default,data],
-# cosmos-xenna) are NOT torch-free like self.ai/api's — there's no light
-# dependency set here, so this job is heavier than a typical "test" stage;
-# stays on `bigbuild` (the default tag) rather than a lighter runner.
-#
-# Scope matches tests/run_tests.sh exactly: tests/api, tests/nodes,
-# tests/pipeline, tests/test_selfai_fixtures.py — the self.ai-added wrapper
-# tests, not NeMo Curator's own upstream test tree. `-m "not gpu and not
-# integration"` excludes the marks that need real GPU hardware or an
-# already-running Ray cluster.
-#
-# tests/test_selfai_fixtures.py hardcodes /app/... paths matching
-# Dockerfile.selfai's COPY layout (api/, tests/ -> /app/), and
-# tests/run_tests.sh's own docstring documents running it inside that
-# container (`docker compose exec self-curator /app/tests/run_tests.sh`).
-# The `ln -sfn "$CI_PROJECT_DIR" /app` below mirrors that layout so those
-# path-hardcoded tests resolve without a real container build.
-#
-# allow_failure: true — this was wired up without a confirmed clean local
-# pass: tests/conftest.py (vendored upstream, not ours to edit) has an
-# autouse session fixture that starts a real Ray cluster bound to the host's
-# network interface for every test, which the review sandbox that added this
-# stage couldn't exercise. Flip to blocking once a real pipeline run is
-# green. Tracked in self.curator#2.
+# Registry auth + buildkit state dir, both OUTSIDE the build context (a SIBLING
+# of $CI_PROJECT_DIR): the CI_JOB_TOKEN credential must never sit where a
+# `COPY . .` could bake it into the image (gitlab-profile#60 trap 3). --root
+# points build bytes at the /builds mount, off the node containerd root (#143).
+.buildkit-before: &buildkit-before
+  - export BK_SCRATCH="${CI_BUILDS_DIR:-/builds}/.buildkit"
+  - mkdir -p "$BK_SCRATCH" 2>/dev/null || export BK_SCRATCH="$(dirname "$CI_PROJECT_DIR")/.buildkit"
+  - mkdir -p "$BK_SCRATCH/state" "$BK_SCRATCH/docker"
+  - export DOCKER_CONFIG="$BK_SCRATCH/docker"
+  - echo "{\"auths\":{\"$CI_REGISTRY\":{\"auth\":\"$(printf '%s:%s' "$CI_REGISTRY_USER" "$CI_JOB_TOKEN" | base64 | tr -d '\n')\"}}}" > "$DOCKER_CONFIG/config.json"
+  - chmod 600 "$DOCKER_CONFIG/config.json"
+  - export BUILDKITD_FLAGS="--oci-worker-no-process-sandbox --root $BK_SCRATCH/state"
+
+# --- test: pytest against the self.ai wrapper layer (bigbuild: torch-heavy) --
 test:curator:
   stage: test
   image: python:3.11-slim-bookworm
@@ -69,39 +72,54 @@ test:curator:
     - apt-get update && apt-get install -y --no-install-recommends build-essential gcc g++ python3-dev git && rm -rf /var/lib/apt/lists/*
     - ln -sfn "$CI_PROJECT_DIR" /app
     - cd /app && pip install --no-cache-dir -e ".[text_cpu]"
-    - pip install --no-cache-dir fastapi "uvicorn[standard]" python-multipart aiofiles pyyaml pytest pytest-asyncio pytest-cov pytest-httpserver pytest-loguru
+    - pip install --no-cache-dir fastapi "uvicorn[standard]" python-multipart aiofiles pyyaml pytest pytest-asyncio pytest-cov pytest-httpserver pytest-loguru PyJWT
   script:
     - cd /app && python -m pytest tests/api tests/nodes tests/pipeline tests/test_selfai_fixtures.py -m "not gpu and not integration" -q --junitxml=tests/results/junit.xml
   artifacts:
     when: always
     reports:
       junit: tests/results/junit.xml
-  allow_failure: true
   rules:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
       changes: [api/**/*, tests/**/*, curator/**/*, pyproject.toml, uv.lock]
     - if: '$CI_COMMIT_BRANCH == "main"'
       changes: [api/**/*, tests/**/*, curator/**/*, pyproject.toml, uv.lock]
 
+# --- build: MR gate — full image, NO push (omit --output = kaniko --no-push) ---
 build:curator:
   stage: build
-  image:
-    name: gcr.io/kaniko-project/executor:debug
-    entrypoint: [""]
+  image: { name: "$BUILDKIT_IMAGE", entrypoint: [""] }
   timeout: 4h
-  before_script:
-    - mkdir -p /kaniko/.docker
-    - echo "{\"auths\":{\"$CI_REGISTRY\":{\"auth\":\"$(printf '%s:%s' "$CI_REGISTRY_USER" "$CI_JOB_TOKEN" | base64 | tr -d '\n')\"}}}" > /kaniko/.docker/config.json
-  script:
-    - >
-      /kaniko/executor
-      --context "$CI_PROJECT_DIR"
-      --dockerfile Dockerfile.selfai
-      --cache=true --cache-repo "$IMAGE/cache"
-      --compressed-caching=false
-      --snapshot-mode=redo
-      --destination "$IMAGE:$CI_COMMIT_SHORT_SHA"
-      --destination "$IMAGE:latest"
+  before_script: *buildkit-before
   rules:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+  script:
+    - >
+      buildctl-daemonless.sh build
+      --frontend dockerfile.v0
+      --local context="$CI_PROJECT_DIR"
+      --local dockerfile="$CI_PROJECT_DIR"
+      --opt filename=Dockerfile.selfai
+      --import-cache "type=registry,ref=${IMAGE}/cache"
+      --export-cache "type=registry,ref=${IMAGE}/cache,mode=max"
+
+# --- publish: build + push :sha and :latest (main only) ---
+publish:curator:
+  stage: publish
+  image: { name: "$BUILDKIT_IMAGE", entrypoint: [""] }
+  timeout: 4h
+  before_script: *buildkit-before
+  rules:
     - if: '$CI_COMMIT_BRANCH == "main"'
+  script:
+    - export TAGS="${IMAGE}:${CI_COMMIT_SHORT_SHA},${IMAGE}:latest"
+    - 'export OUT="type=image,\"name=${TAGS}\",push=true"'
+    - >
+      buildctl-daemonless.sh build
+      --frontend dockerfile.v0
+      --local context="$CI_PROJECT_DIR"
+      --local dockerfile="$CI_PROJECT_DIR"
+      --opt filename=Dockerfile.selfai
+      --import-cache "type=registry,ref=${IMAGE}/cache"
+      --export-cache "type=registry,ref=${IMAGE}/cache,mode=max"
+      --output "$OUT"
