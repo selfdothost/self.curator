@@ -46,7 +46,8 @@ TEST_SERVICE_AUTH_AUDIENCE = "self.curator"
 ALL_SCOPES = (
     "jobs:read jobs:create jobs:write "
     "data:read data:write "
-    "stages:read stages:write"
+    "stages:read stages:write "
+    "system:read system:write"
 )
 
 

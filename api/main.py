@@ -19,6 +19,7 @@ from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, UploadFi
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
+import vram
 from auth import require_scope
 
 # ─── Constants ──────────────────────────────────────────────────────────
@@ -142,6 +143,48 @@ _processes: Dict[str, subprocess.Popen] = {}
 app = FastAPI(title="Curator API", version=API_VERSION)
 
 
+# ─── VRAM lease surface ─────────────────────────────────────────────────
+#
+# self.curator shares the 4090 with self.llamolotl / self.speak / self.sketch,
+# all of which are registered consumers in core's VRAM lease registry. These two
+# hooks are what make this pod visible to that broker: what it is holding, and
+# what happens when core asks for the card back. See api/vram.py.
+
+
+def _running_pipelines() -> List[tuple]:
+    """(job_id, Popen) for every job that is RUNNING *and* still has a live
+    subprocess handle. Both conditions matter: a job whose record says RUNNING
+    but whose handle is gone (container restart) is not something we can attribute
+    VRAM to or terminate."""
+    return [
+        (job_id, proc)
+        for job_id, proc in _processes.items()
+        if _jobs.get(job_id) is not None and _jobs[job_id].status == JobStatus.RUNNING
+    ]
+
+
+def _on_job_killed_by_estop(job_id: str, reason: str) -> None:
+    """Settle a job record that the VRAM e-stop terminated.
+
+    Marked CANCELLED here, not FAILED: nothing went wrong with the pipeline, an
+    operator took the GPU back. self.ai owns whether the work is retried — it
+    requeues its own job row for the next curator window — so this side only has
+    to record accurately that we stopped."""
+    job = _jobs.get(job_id)
+    if job is None:
+        return
+    job.status = JobStatus.CANCELLED
+    job.error_message = reason
+    job.finished_at = datetime.now(timezone.utc)
+    _processes.pop(job_id, None)
+    _save_jobs()
+
+
+vram.set_running_jobs_provider(_running_pipelines)
+vram.set_job_killed_callback(_on_job_killed_by_estop)
+app.include_router(vram.router)
+
+
 # ─── Persistence ────────────────────────────────────────────────────────
 
 
@@ -255,6 +298,10 @@ def _start_job(job: CurationJob) -> None:
             stderr=subprocess.STDOUT,
             env=env,
             cwd=str(WORKSPACE),
+            # Own process group, so a VRAM e-stop can signal the whole pipeline
+            # tree at once (api/vram.py:_terminate_tree). Ray leaves worker
+            # processes holding VRAM if only the parent is killed.
+            start_new_session=True,
         )
     except Exception as e:
         job.status = JobStatus.FAILED
@@ -267,6 +314,10 @@ def _start_job(job: CurationJob) -> None:
     job.pid = proc.pid
     job.started_at = datetime.now(timezone.utc)
     _processes[job.job_id] = proc
+    # Note the start time + card baseline for the VRAM lease surface: the polite
+    # refusal quotes how long the run has been going, and the baseline is the
+    # fallback attribution when NVML cannot see our pids (see api/vram.py).
+    vram.record_job_start(job.job_id)
     _save_jobs()
 
 
@@ -310,6 +361,7 @@ def _poll_jobs_once():
                     job.job_id, job.name, job.output_path
                 )
             del _processes[job_id]
+            vram.clear_job_start(job_id)
             _save_jobs()
 
 
@@ -655,6 +707,7 @@ def _do_cancel(job_id: str) -> dict:
 
     job.status = JobStatus.CANCELLED
     job.finished_at = datetime.now(timezone.utc)
+    vram.clear_job_start(job_id)
     _save_jobs()
     return {"status": "cancelled", "job_id": job_id}
 

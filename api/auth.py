@@ -32,6 +32,11 @@ api/selfai_ui/routers/curator.py — keep both lists in sync):
                  ticket-scoping narrows *who* can reach this endpoint, it
                  does not make arbitrary code storage itself safe; that is
                  self.ai#14's surface, not this module's)
+  system:read  - read this pod's VRAM state (core's lease poller, api/vram.py)
+  system:write - ask this pod to release VRAM, including the e-stop that
+                 terminates a running pipeline. Same scope pair self.speak and
+                 self.sketch gate their vram-state/vram-release on, so core mints
+                 one shape for every lease consumer.
 
 NetworkPolicy-level pod-to-pod restriction is a complementary defense-in-
 depth layer, explicitly out of scope here (see self.llamolotl#12's own
