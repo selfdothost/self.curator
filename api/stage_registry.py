@@ -10,10 +10,12 @@ Two-layer architecture:
 Pipeline configs reference stages as {"source": "builtin"|"custom", "ref": "<name-or-uuid>"}.
 """
 
+import ast
 import inspect
 import importlib
 import importlib.util
 import json
+import textwrap
 import uuid
 from pathlib import Path
 from typing import Any
@@ -61,21 +63,55 @@ def _categorize_stage(cls_name: str, module_path: str) -> str:
     return "other"
 
 
+#: Every module that must be imported for its stages to exist in the catalog.
+#: Module-level, not a local inside ``_load_text_stages``, so the set of paths
+#: is directly assertable — the bug this list once had (three missing paths)
+#: is invisible at runtime on a machine without the optional deps, and a test
+#: that could only catch it on a GPU box would not have caught it.
+TEXT_STAGE_MODULES: tuple[str, ...] = (
+    "curator.stages.text.modules",
+    "curator.stages.text.filters",
+    "curator.stages.text.classifiers",
+    "curator.stages.text.modifiers",
+    "curator.stages.text.deduplication",
+    "curator.stages.text.io.reader",
+    "curator.stages.text.io.writer",
+    # --- GPU-backed stages, previously unreachable from the catalog ---
+    # Embedders (SentenceTransformer / vLLM): +3 stages
+    "curator.stages.text.embedders",
+    # Exact dedup (hash-based): +2
+    "curator.stages.deduplication.exact.workflow",
+    # Fuzzy dedup (MinHash -> LSH -> connected components): +5
+    "curator.stages.deduplication.fuzzy.workflow",
+    # Semantic dedup (embed -> k-means -> pairwise cosine): +5
+    "curator.stages.deduplication.semantic.workflow",
+)
+
+
 def _load_text_stages() -> None:
-    """Import all text stage modules to trigger StageMeta registration."""
-    _modules = [
-        "curator.stages.text.modules",
-        "curator.stages.text.filters",
-        "curator.stages.text.classifiers",
-        "curator.stages.text.modifiers",
-        "curator.stages.text.deduplication",
-        "curator.stages.text.io.reader",
-        "curator.stages.text.io.writer",
-    ]
-    for mod_name in _modules:
+    """Import all text stage modules to trigger StageMeta registration.
+
+    Registration is an IMPORT SIDE EFFECT (``StageMeta.__new__`` populates
+    ``_STAGE_REGISTRY``), so a stage that is never imported simply does not
+    exist as far as the catalog is concerned — silently, with no error anywhere.
+    That is how the GPU stages went missing: this list covered
+    ``curator.stages.text.deduplication`` (the *removal* helper) but never
+    ``curator.stages.deduplication`` (where exact, fuzzy and semantic dedup
+    actually live), nor the embedders. ``_is_text_stage`` already accepted both,
+    so nothing rejected them; they were just never loaded.
+
+    Importing the ``curator.stages.deduplication`` PACKAGE is not enough — it
+    registers nothing on its own. The ``workflow`` submodules are where the
+    stage classes are defined, so each has to be named.
+    """
+    for mod_name in TEXT_STAGE_MODULES:
         try:
             importlib.import_module(mod_name)
         except ImportError as e:
+            # Deliberately non-fatal and per-module: the dedup/embedder stacks
+            # pull heavy optional deps (cuDF/RAPIDS, sentence-transformers). A
+            # deployment without them should lose those catalog entries, not the
+            # whole catalog.
             logger.warning(f"Could not import {mod_name}: {e}")
 
 
@@ -103,17 +139,87 @@ def _resolve_display_name(cls: type, cls_name: str) -> str:
     return cls_name
 
 
-def get_text_stages_by_category() -> dict[str, list[dict[str, str]]]:
+def _gpu_from_init_source(cls: type) -> bool:
+    """Detect ``self.resources = Resources(gpus=..., gpu_memory_gb=...)`` inside
+    ``__init__``, statically.
+
+    Stages declare resources two different ways, and only one is visible on the
+    class::
+
+        class LSHStage(...):
+            resources = Resources(gpus=1.0)        # class attribute — visible
+
+        class KMeansStage(...):
+            def __init__(self, ...):
+                self.resources = Resources(gpus=1.0)   # instance — NOT visible
+
+    Reading ``getattr(cls, "resources")`` therefore silently under-reports: on
+    the live pod it flagged 3 stages as GPU while missing semantic dedup's
+    k-means and pairwise-cosine passes, which are exactly the GPU work a
+    curation window exists to run.
+
+    Instantiating the class to find out is not an option — some stages load a
+    model in ``__init__`` — so this parses the source instead. Source is
+    unavailable for C extensions and some dynamic classes; that just yields
+    False, same as before.
+    """
+    try:
+        source = inspect.getsource(cls)
+    except (OSError, TypeError):
+        return False
+    try:
+        tree = ast.parse(textwrap.dedent(source))
+    except SyntaxError:
+        return False
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        func_name = getattr(func, "id", None) or getattr(func, "attr", None)
+        if func_name != "Resources":
+            continue
+        for kw in node.keywords:
+            if kw.arg not in ("gpus", "gpu_memory_gb"):
+                continue
+            value = kw.value
+            # Only a literal is decidable statically; a computed value (a name,
+            # an expression) is left to the class-attribute path rather than
+            # guessed at.
+            if (
+                isinstance(value, ast.Constant)
+                and isinstance(value.value, int | float)
+                and value.value > 0
+            ):
+                return True
+    return False
+
+
+def _requires_gpu(cls: type) -> bool:
+    """Whether a stage asks for a GPU.
+
+    Prefers the declared class attribute (authoritative when present) and falls
+    back to a static read of ``__init__`` for the stages that only set
+    ``self.resources`` at construction time. This is a LOWER BOUND: a stage that
+    computes its resources dynamically will report False.
+    """
+    resources = getattr(cls, "resources", None)
+    if resources is not None and bool(getattr(resources, "requires_gpu", False)):
+        return True
+    return _gpu_from_init_source(cls)
+
+
+def get_text_stages_by_category() -> dict[str, list[dict[str, Any]]]:
     """Return text stages grouped by category.
 
     Returns:
-        Dict mapping category -> list of {id, name} dicts.
+        Dict mapping category -> list of {id, name, source, requires_gpu} dicts.
     """
     from curator.stages.base import _STAGE_REGISTRY
 
     _load_text_stages()
 
-    categories: dict[str, list[dict[str, str]]] = {}
+    categories: dict[str, list[dict[str, Any]]] = {}
     for cls_name, cls in sorted(_STAGE_REGISTRY.items()):
         if not _is_text_stage(cls):
             continue
@@ -124,18 +230,23 @@ def get_text_stages_by_category() -> dict[str, list[dict[str, str]]]:
             "id": cls_name,
             "name": display_name,
             "source": "builtin",
+            # Carried on the LIST, not just the detail. A palette that wants to
+            # mark which stages need the card would otherwise have to fetch every
+            # stage's detail to find out. Additive field; existing callers ignore it.
+            "requires_gpu": _requires_gpu(cls),
         })
     return categories
 
 
-def get_category_stages(category: str) -> list[dict[str, str]] | None:
+def get_category_stages(category: str) -> list[dict[str, Any]] | None:
     """Return stages for a specific category.
 
     Args:
         category: The category name (classifiers, filters, modifiers, etc.)
 
     Returns:
-        List of {id, name} dicts, or None if category doesn't exist.
+        List of {id, name, source, requires_gpu} dicts, or None if the category
+        doesn't exist.
     """
     all_categories = get_text_stages_by_category()
     return all_categories.get(category)
@@ -194,17 +305,20 @@ def get_text_stage_detail(stage_id: str) -> dict[str, Any] | None:
     except (ValueError, TypeError) as e:
         logger.warning(f"Could not introspect {stage_id}: {e}")
 
-    # Resource info
+    # Resource info. `requires_gpu` comes from the SAME helper the category
+    # listing uses, so the two endpoints cannot disagree about whether a stage
+    # needs the card — this block used to read `getattr(cls, "resources")`
+    # directly, which misses every stage that only sets `self.resources` in
+    # __init__ (semantic dedup's k-means and pairwise passes, MinHash, ...).
     resources_cls = getattr(cls, "resources", None)
-    resource_info = {}
-    if resources_cls is not None:
-        resource_info = {
-            "cpus": getattr(resources_cls, "cpus", 1.0),
-            "requires_gpu": getattr(resources_cls, "requires_gpu", False),
-        }
-        if getattr(resources_cls, "requires_gpu", False):
-            resource_info["gpu_memory_gb"] = getattr(resources_cls, "gpu_memory_gb", None)
-            resource_info["gpus"] = getattr(resources_cls, "gpus", 1)
+    needs_gpu = _requires_gpu(cls)
+    resource_info: dict[str, Any] = {
+        "cpus": getattr(resources_cls, "cpus", 1.0) if resources_cls is not None else 1.0,
+        "requires_gpu": needs_gpu,
+    }
+    if needs_gpu and resources_cls is not None:
+        resource_info["gpu_memory_gb"] = getattr(resources_cls, "gpu_memory_gb", None)
+        resource_info["gpus"] = getattr(resources_cls, "gpus", 1)
 
     return {
         "id": stage_id,
